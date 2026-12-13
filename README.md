@@ -3,7 +3,8 @@
 **Rust + GPUI**로 만든 고속 macOS 파일 탐색기 `silo`입니다.
 
 - 공통 기능 명세: [SPEC.md](./SPEC.md)
-- 비교 구현체: `../silo-swift` (Swift + AppKit)
+
+![](./silo-gpui.png)
 
 ## 기술 스택
 
