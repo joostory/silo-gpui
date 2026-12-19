@@ -324,6 +324,11 @@ impl FolderTreeState {
         std::fs::write(file, body)
     }
 
+    pub fn reload_favorites(&mut self) {
+        self.favorites = Self::load_favorites().unwrap_or_else(Self::default_favorites);
+        self.rebuild_rows();
+    }
+
     pub fn is_expanded(&self, path: &Path) -> bool {
         self.expanded.contains(path)
     }

@@ -7,12 +7,11 @@ mod theme;
 mod tree;
 mod watcher;
 
-use gpui::{
-    App, Application, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions,
-    prelude::*, px, size,
-};
+use gpui::{App, Application, Menu, MenuItem};
 
-use crate::app::{CloseWindow, Quit, SiloApp, bind_app_keys};
+use crate::app::{
+    CloseWindow, NewFolder, NewWindow, Quit, bind_app_keys, init_shared_state, open_silo_window,
+};
 use crate::fs::resolve_cli_path;
 use crate::text_input::bind_text_input_keys;
 
@@ -37,8 +36,18 @@ fn main() {
     };
 
     Application::new().run(move |cx: &mut App| {
+        init_shared_state(cx);
         bind_text_input_keys(cx);
         bind_app_keys(cx);
+
+        cx.on_action(|_: &Quit, cx| {
+            cx.quit();
+        });
+
+        cx.on_action(|_: &NewWindow, cx| {
+            let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
+            open_silo_window(home, None, None, cx);
+        });
 
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
@@ -47,32 +56,22 @@ fn main() {
         })
         .detach();
 
-        cx.set_menus(vec![Menu {
-            name: "Silo".into(),
-            items: vec![
-                MenuItem::action("Close Window", CloseWindow),
-                MenuItem::action("Quit Silo", Quit),
-            ],
-        }]);
-
-        let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
-        let initial_dir = initial_dir.clone();
-        let initial_select = initial_select.clone();
-
-        let _ = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Silo".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
+        cx.set_menus(vec![
+            Menu {
+                name: "Silo".into(),
+                items: vec![MenuItem::action("Quit Silo", Quit)],
             },
-            move |window, cx| {
-                cx.new(|cx| SiloApp::new(initial_dir, initial_select, window, cx))
+            Menu {
+                name: "File".into(),
+                items: vec![
+                    MenuItem::action("New Window", NewWindow),
+                    MenuItem::action("New Folder", NewFolder),
+                    MenuItem::separator(),
+                    MenuItem::action("Close Window", CloseWindow),
+                ],
             },
-        );
+        ]);
 
-        cx.activate(true);
+        open_silo_window(initial_dir.clone(), initial_select.clone(), None, cx);
     });
 }

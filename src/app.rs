@@ -4,10 +4,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use gpui::{
-    App, ClipboardItem, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, Focusable,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, actions, div, img,
-    prelude::*, px, rgba, uniform_list,
+    App, Bounds, ClipboardItem, Context, CursorStyle, Entity, EventEmitter, ExternalPaths,
+    FocusHandle, Focusable, Global, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ScrollStrategy, SharedString, Subscription, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, div, img, prelude::*,
+    px, rgba, size, uniform_list,
 };
 
 use crate::fs::{
@@ -25,6 +26,7 @@ actions!(
     silo,
     [
         Quit,
+        NewWindow,
         CloseWindow,
         SwitchPane,
         MoveUp,
@@ -58,6 +60,7 @@ actions!(
 pub fn bind_app_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-n", NewWindow, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("tab", SwitchPane, Some("SiloMain")),
         KeyBinding::new("up", MoveUp, Some("SiloMain")),
@@ -125,9 +128,111 @@ enum ActivePane {
 }
 
 #[derive(Debug, Clone)]
-enum ClipboardMode {
+pub enum ClipboardMode {
     Copy(Vec<PathBuf>),
     Cut(Vec<PathBuf>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum SharedStateEvent {
+    ClipboardChanged,
+    FavoritesChanged,
+}
+
+#[derive(Default)]
+pub struct SharedState {
+    pub file_clipboard: Option<ClipboardMode>,
+}
+
+impl EventEmitter<SharedStateEvent> for SharedState {}
+
+pub struct SharedAppState(pub Entity<SharedState>);
+
+impl Global for SharedAppState {}
+
+pub fn init_shared_state(cx: &mut App) {
+    let entity = cx.new(|_| SharedState::default());
+    cx.set_global(SharedAppState(entity));
+}
+
+pub fn format_window_title(dir: &Path) -> String {
+    if dir == Path::new("/") {
+        "/ — Silo".to_string()
+    } else if dirs::home_dir().as_deref() == Some(dir) {
+        "~ — Silo".to_string()
+    } else {
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| dir.to_string_lossy().to_string());
+        format!("{name} — Silo")
+    }
+}
+
+fn cascade_bounds(
+    prev: Bounds<Pixels>,
+    display_bounds: Option<Bounds<Pixels>>,
+) -> Option<Bounds<Pixels>> {
+    let offset = px(28.0);
+    let mut origin = Point {
+        x: prev.origin.x + offset,
+        y: prev.origin.y + offset,
+    };
+    if let Some(db) = display_bounds {
+        let max_x = (db.origin.x + db.size.width - prev.size.width).max(db.origin.x);
+        let max_y = (db.origin.y + db.size.height - prev.size.height).max(db.origin.y);
+        if origin.x > max_x || origin.y > max_y {
+            return None;
+        }
+        origin.x = origin.x.max(db.origin.x);
+        origin.y = origin.y.max(db.origin.y);
+    }
+    Some(Bounds {
+        origin,
+        size: prev.size,
+    })
+}
+
+fn next_window_bounds(source_bounds: Option<Bounds<Pixels>>, cx: &mut App) -> Bounds<Pixels> {
+    let default_size = size(px(1100.0), px(720.0));
+
+    if let Some(prev) = source_bounds {
+        let display = cx
+            .displays()
+            .into_iter()
+            .find(|d| d.bounds().contains(&prev.origin))
+            .or_else(|| cx.primary_display());
+        let display_bounds = display.as_ref().map(|d| d.bounds());
+        let display_id = display.as_ref().map(|d| d.id());
+
+        cascade_bounds(prev, display_bounds)
+            .unwrap_or_else(|| Bounds::centered(display_id, prev.size, cx))
+    } else {
+        Bounds::centered(None, default_size, cx)
+    }
+}
+
+pub fn open_silo_window(
+    initial_dir: PathBuf,
+    initial_select: Option<PathBuf>,
+    source_bounds: Option<Bounds<Pixels>>,
+    cx: &mut App,
+) {
+    let bounds = next_window_bounds(source_bounds, cx);
+    let title = format_window_title(&initial_dir);
+
+    let _ = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        move |window, cx| cx.new(|cx| SiloApp::new(initial_dir, initial_select, window, cx)),
+    );
+    cx.activate(true);
 }
 
 #[derive(Debug, Clone)]
@@ -184,8 +289,9 @@ pub struct SiloApp {
     sidebar_width: Pixels,
     resizing_sidebar: bool,
 
-    // Clipboard & feedback
-    file_clipboard: Option<ClipboardMode>,
+    // Shared cross-window state & feedback
+    shared_state: Entity<SharedState>,
+    last_window_title: String,
     status_message: Option<StatusMessage>,
 
     // Icons, Quick Look, FS Watcher
@@ -276,10 +382,26 @@ impl SiloApp {
             },
         ));
 
+        let shared_state = cx.global::<SharedAppState>().0.clone();
+        subscriptions.push(cx.subscribe(
+            &shared_state,
+            |this, _, event: &SharedStateEvent, cx| match event {
+                SharedStateEvent::ClipboardChanged => {
+                    cx.notify();
+                }
+                SharedStateEvent::FavoritesChanged => {
+                    this.tree.reload_favorites();
+                    cx.notify();
+                }
+            },
+        ));
+
         let show_hidden = false;
         let tree = FolderTreeState::new(&initial_dir, show_hidden);
         let mut watcher = DirWatcher::new();
         watcher.watch(&initial_dir);
+        let initial_title = format_window_title(&initial_dir);
+        window.set_window_title(&initial_title);
 
         let mut app = Self {
             tree_focus,
@@ -311,7 +433,8 @@ impl SiloApp {
             _subscriptions: subscriptions,
             sidebar_width: px(240.0),
             resizing_sidebar: false,
-            file_clipboard: None,
+            shared_state,
+            last_window_title: initial_title,
             status_message: None,
             icon_cache: IconCache::new(),
             quicklook_child: None,
@@ -351,6 +474,28 @@ impl SiloApp {
             ActivePane::Tree => window.focus(&self.tree_focus),
             ActivePane::List => window.focus(&self.list_focus),
         }
+    }
+
+    fn file_clipboard(&self, cx: &App) -> Option<ClipboardMode> {
+        self.shared_state.read(cx).file_clipboard.clone()
+    }
+
+    fn set_file_clipboard(&self, mode: Option<ClipboardMode>, cx: &mut Context<Self>) {
+        self.shared_state.update(cx, |state, cx| {
+            state.file_clipboard = mode;
+            cx.emit(SharedStateEvent::ClipboardChanged);
+        });
+    }
+
+    fn notify_favorites_changed(&self, cx: &mut Context<Self>) {
+        self.shared_state.update(cx, |_, cx| {
+            cx.emit(SharedStateEvent::FavoritesChanged);
+        });
+    }
+
+    fn open_dir_in_new_window(&self, dir: PathBuf, window: &Window, cx: &mut Context<Self>) {
+        let bounds = window.window_bounds().get_bounds();
+        open_silo_window(dir, None, Some(bounds), cx);
     }
 
     fn set_status(&mut self, text: impl Into<String>, is_error: bool) {
@@ -531,6 +676,10 @@ impl SiloApp {
 
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
         cx.quit();
+    }
+
+    fn on_new_window(&mut self, _: &NewWindow, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_dir_in_new_window(self.current_dir.clone(), window, cx);
     }
 
     fn on_close_window(&mut self, _: &CloseWindow, window: &mut Window, _: &mut Context<Self>) {
@@ -973,7 +1122,7 @@ impl SiloApp {
     }
 
     fn paste_into_dir(&mut self, dest_dir: &Path, cx: &mut Context<Self>) {
-        let Some(mode) = self.file_clipboard.clone() else {
+        let Some(mode) = self.file_clipboard(cx) else {
             return;
         };
         let (sources, is_cut) = match mode {
@@ -983,7 +1132,7 @@ impl SiloApp {
         match copy_or_move_items(&sources, dest_dir, is_cut) {
             Ok(created) => {
                 if is_cut {
-                    self.file_clipboard = None;
+                    self.set_file_clipboard(None, cx);
                 }
                 if dest_dir == self.current_dir {
                     let first = created.first().map(PathBuf::as_path);
@@ -1036,7 +1185,7 @@ impl SiloApp {
         } else {
             format!("Copied {} items", entries.len())
         };
-        self.file_clipboard = Some(ClipboardMode::Copy(paths));
+        self.set_file_clipboard(Some(ClipboardMode::Copy(paths)), cx);
         self.set_status(msg, false);
         cx.notify();
     }
@@ -1052,13 +1201,13 @@ impl SiloApp {
         } else {
             format!("Cut {} items", entries.len())
         };
-        self.file_clipboard = Some(ClipboardMode::Cut(paths));
+        self.set_file_clipboard(Some(ClipboardMode::Cut(paths)), cx);
         self.set_status(msg, false);
         cx.notify();
     }
 
     fn on_paste_files(&mut self, _: &PasteFiles, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(mode) = self.file_clipboard.clone() else {
+        let Some(mode) = self.file_clipboard(cx) else {
             return;
         };
         let (sources, is_cut) = match mode {
@@ -1068,7 +1217,7 @@ impl SiloApp {
         match copy_or_move_items(&sources, &self.current_dir, is_cut) {
             Ok(created) => {
                 if is_cut {
-                    self.file_clipboard = None;
+                    self.set_file_clipboard(None, cx);
                 }
                 let first = created.first().map(PathBuf::as_path);
                 self.reload_directory(first);
@@ -1206,8 +1355,8 @@ impl SiloApp {
             self.filter_input.update(cx, |inp, cx| inp.set_text("", cx));
             self.apply_filter_and_sort(None);
             cx.notify();
-        } else if self.file_clipboard.is_some() {
-            self.file_clipboard = None;
+        } else if self.file_clipboard(cx).is_some() {
+            self.set_file_clipboard(None, cx);
             self.set_status("Cleared file clipboard", false);
             cx.notify();
         }
@@ -1373,6 +1522,13 @@ impl SiloApp {
                         toggle_pill("btn-new-folder", "+ Folder", false).on_click(cx.listener(
                             |this, _, window, cx| {
                                 this.on_new_folder(&NewFolder, window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        toggle_pill("btn-new-window", "+ Window", false).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.on_new_window(&NewWindow, window, cx);
                             },
                         )),
                     ),
@@ -1982,7 +2138,8 @@ impl SiloApp {
                     count,
                     cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                         let mut items = Vec::with_capacity(range.len());
-                        let cut_paths: Option<&[PathBuf]> = match &this.file_clipboard {
+                        let clipboard = this.file_clipboard(cx);
+                        let cut_paths: Option<&[PathBuf]> = match &clipboard {
                             Some(ClipboardMode::Cut(paths)) => Some(paths.as_slice()),
                             _ => None,
                         };
@@ -2262,7 +2419,8 @@ impl SiloApp {
         let has_target = menu.target_path.is_some();
         let from_tree = menu.from_tree;
         let target_path = menu.target_path.clone();
-        let has_clipboard = self.file_clipboard.is_some();
+        let target_is_dir = menu.target_is_dir;
+        let has_clipboard = self.file_clipboard(cx).is_some();
         let fav_target: Option<PathBuf> = if menu.target_is_dir {
             Some(
                 menu.target_path
@@ -2285,7 +2443,7 @@ impl SiloApp {
 
         let win_size = window.viewport_size();
         let menu_w = px(215.0);
-        let menu_h = px(320.0);
+        let menu_h = px(350.0);
         let x = menu
             .position
             .x
@@ -2355,6 +2513,7 @@ impl SiloApp {
         if from_tree {
             if let Some(dir_path) = target_path.clone() {
                 let open_path = dir_path.clone();
+                let open_new_win_path = dir_path.clone();
                 let new_folder_parent = dir_path.clone();
                 let copy_path = dir_path.clone();
                 let cut_path = dir_path.clone();
@@ -2371,6 +2530,13 @@ impl SiloApp {
                         },
                     )))
                     .child(
+                        menu_item("ctx-open-new-window", "새 창에서 열기", "⌘N", true, false)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.context_menu = None;
+                                this.open_dir_in_new_window(open_new_win_path.clone(), window, cx);
+                            })),
+                    )
+                    .child(
                         menu_item("ctx-new-folder", "새 폴더", "⌘⇧N", true, false).on_click(
                             cx.listener(move |this, _, window, cx| {
                                 this.context_menu = None;
@@ -2382,7 +2548,10 @@ impl SiloApp {
                     .child(menu_item("ctx-copy", "복사", "⌘C", true, false).on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.context_menu = None;
-                            this.file_clipboard = Some(ClipboardMode::Copy(vec![copy_path.clone()]));
+                            this.set_file_clipboard(
+                                Some(ClipboardMode::Copy(vec![copy_path.clone()])),
+                                cx,
+                            );
                             this.set_status("Copied folder", false);
                             cx.notify();
                         },
@@ -2393,8 +2562,10 @@ impl SiloApp {
                             |d| {
                                 d.on_click(cx.listener(move |this, _, _, cx| {
                                     this.context_menu = None;
-                                    this.file_clipboard =
-                                        Some(ClipboardMode::Cut(vec![cut_path.clone()]));
+                                    this.set_file_clipboard(
+                                        Some(ClipboardMode::Cut(vec![cut_path.clone()])),
+                                        cx,
+                                    );
                                     this.set_status("Cut folder", false);
                                     cx.notify();
                                 }))
@@ -2450,6 +2621,11 @@ impl SiloApp {
                     );
             }
         } else if has_target {
+            let new_win_dir = if target_is_dir {
+                target_path.clone()
+            } else {
+                None
+            };
             panel = panel
                 .child(menu_item("ctx-open", "열기", "⏎", true, false).on_click(cx.listener(
                     |this, _, window, cx| {
@@ -2457,6 +2633,15 @@ impl SiloApp {
                         this.activate_selected_list_item(window, cx);
                     },
                 )))
+                .when_some(new_win_dir, |p, dir_path| {
+                    p.child(
+                        menu_item("ctx-open-new-window", "새 창에서 열기", "⌘N", true, false)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.context_menu = None;
+                                this.open_dir_in_new_window(dir_path.clone(), window, cx);
+                            })),
+                    )
+                })
                 .child(menu_item("ctx-ql", "미리보기", "Space", true, false).on_click(cx.listener(
                     |this, _, window, cx| {
                         this.context_menu = None;
@@ -2510,6 +2695,14 @@ impl SiloApp {
         } else {
             panel = panel
                 .child(
+                    menu_item("ctx-open-new-window", "새 창에서 열기", "⌘N", true, false).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.context_menu = None;
+                            this.open_dir_in_new_window(this.current_dir.clone(), window, cx);
+                        }),
+                    ),
+                )
+                .child(
                     menu_item("ctx-new-folder", "새 폴더", "⌘⇧N", true, false).on_click(
                         cx.listener(|this, _, window, cx| {
                             this.context_menu = None;
@@ -2541,10 +2734,14 @@ impl SiloApp {
                     move |this, _, _, cx| {
                         this.context_menu = None;
                         if is_fav {
-                            this.tree.remove_favorite(&fav_path);
+                            if this.tree.remove_favorite(&fav_path) {
+                                this.notify_favorites_changed(cx);
+                            }
                             this.set_status("Removed from Favorites", false);
                         } else {
-                            this.tree.add_favorite(fav_path.clone());
+                            if this.tree.add_favorite(fav_path.clone()) {
+                                this.notify_favorites_changed(cx);
+                            }
                             this.set_status("Added to Favorites", false);
                         }
                         cx.notify();
@@ -2696,7 +2893,7 @@ impl SiloApp {
         )
     }
 
-    fn render_status_bar(&self) -> impl IntoElement {
+    fn render_status_bar(&self, cx: &App) -> impl IntoElement {
         let total = self.visible_entries.len();
         let selected_count = self.selected_indices.len();
         let count_text = if self.filter_query.is_empty() {
@@ -2709,7 +2906,7 @@ impl SiloApp {
             format!("{total} of {} items (filtered)", self.all_entries.len())
         };
 
-        let clipboard_badge = self.file_clipboard.as_ref().map(|mode| match mode {
+        let clipboard_badge = self.file_clipboard(cx).map(|mode| match mode {
             ClipboardMode::Copy(paths) => format!("Copied: {} item(s)", paths.len()),
             ClipboardMode::Cut(paths) => format!("Cut: {} item(s)", paths.len()),
         });
@@ -2763,6 +2960,12 @@ impl SiloApp {
 
 impl Render for SiloApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = format_window_title(&self.current_dir);
+        if self.last_window_title != title {
+            window.set_window_title(&title);
+            self.last_window_title = title;
+        }
+
         div()
             .relative()
             .flex()
@@ -2772,6 +2975,7 @@ impl Render for SiloApp {
             .text_color(Theme::text_primary())
             .key_context("SiloMain")
             .on_action(cx.listener(Self::on_quit))
+            .on_action(cx.listener(Self::on_new_window))
             .on_action(cx.listener(Self::on_close_window))
             .on_action(cx.listener(Self::on_switch_pane))
             .on_action(cx.listener(Self::on_move_up))
@@ -2817,9 +3021,58 @@ impl Render for SiloApp {
                     .child(self.render_file_list(window, cx)),
             )
             // Status bar
-            .child(self.render_status_bar())
+            .child(self.render_status_bar(cx))
             // Floating overlays (Context Menu & Get Info modal)
             .children(self.render_context_menu(window, cx))
             .children(self.render_info_modal(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_window_title() {
+        assert_eq!(format_window_title(Path::new("/")), "/ — Silo");
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(format_window_title(&home), "~ — Silo");
+        }
+        assert_eq!(
+            format_window_title(Path::new("/tmp/my-folder")),
+            "my-folder — Silo"
+        );
+    }
+
+    #[test]
+    fn test_cascade_bounds_normal_and_overflow() {
+        let display = Bounds {
+            origin: Point {
+                x: px(0.0),
+                y: px(0.0),
+            },
+            size: size(px(1440.0), px(900.0)),
+        };
+        let win = Bounds {
+            origin: Point {
+                x: px(100.0),
+                y: px(80.0),
+            },
+            size: size(px(1100.0), px(720.0)),
+        };
+
+        let next = cascade_bounds(win, Some(display)).expect("should cascade within display");
+        assert_eq!(next.origin.x, px(128.0));
+        assert_eq!(next.origin.y, px(108.0));
+        assert_eq!(next.size, win.size);
+
+        let near_edge = Bounds {
+            origin: Point {
+                x: px(330.0),
+                y: px(170.0),
+            },
+            size: size(px(1100.0), px(720.0)),
+        };
+        assert!(cascade_bounds(near_edge, Some(display)).is_none());
     }
 }
